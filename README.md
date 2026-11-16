@@ -263,6 +263,8 @@ Chunk count for a tenant, and dropping a tenant's whole collection.
 | `QDRANT_URL`      | *(empty = embedded mode)*    | Qdrant server URL, e.g. `http://qdrant:6333`  |
 | `QDRANT_PATH`     | `./data/qdrant`              | Local Qdrant storage path (embedded mode)     |
 | `TOP_K`           | `4`                          | Chunks retrieved per question                 |
+| `CHUNK_SIZE`      | `600`                        | Default chunk size in characters (overridable per upload) |
+| `CHUNK_OVERLAP`   | `120`                        | Default chunk overlap in characters; must be smaller than `CHUNK_SIZE` |
 | `HYBRID_RETRIEVAL`| *(empty = off)*              | `1`/`true` enables hybrid (vector + BM25, RRF) retrieval by default; per-request `"hybrid"` overrides it |
 
 > Note: a tenant's collection is created with the vector size of the
