@@ -81,6 +81,18 @@ def test_run_evaluation_end_to_end_offline(client):
     assert report["summary"]["hit@1"] >= 2 / 3
 
 
+def test_run_evaluation_with_multi_query_offline(client):
+    qa_set = [
+        {"id": "q01", "question": "How many days to request a refund?", "expected": "30 days"},
+        {"id": "q06", "question": "How long does standard shipping take within Europe?", "expected": "3 to 5 business days"},
+        {"id": "q11", "question": "What are the password requirements?", "expected": "12 characters"},
+    ]
+    report = run_evaluation(client, qa_set, SAMPLE_TXT, top_k=4, multi_query=True)
+    assert report["summary"]["total"] == 3
+    assert report["summary"]["misses"] == 0
+    assert all(item["rank"] is not None for item in report["results"])
+
+
 def test_run_evaluation_rejects_bad_top_k(client):
     with pytest.raises(ValueError):
         run_evaluation(client, [], SAMPLE_TXT, top_k=0)

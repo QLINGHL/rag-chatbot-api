@@ -24,6 +24,7 @@ ENV_VARS = {
     "CHUNK_SIZE": ("chunk_size", "800", 800),
     "CHUNK_OVERLAP": ("chunk_overlap", "50", 50),
     "HYBRID_RETRIEVAL": ("hybrid_retrieval", "true", True),
+    "MULTI_QUERY_RETRIEVAL": ("multi_query_retrieval", "true", True),
 }
 
 # The defaults users see when a variable is unset (must match config.py
@@ -39,6 +40,7 @@ DOCUMENTED_DEFAULTS = {
     "CHUNK_SIZE": 600,
     "CHUNK_OVERLAP": 120,
     "HYBRID_RETRIEVAL": False,
+    "MULTI_QUERY_RETRIEVAL": False,
 }
 
 
@@ -112,6 +114,25 @@ def test_hybrid_retrieval_flag_parsing(monkeypatch, tmp_path, raw, expected):
     _clear_env(monkeypatch)
     monkeypatch.setenv("HYBRID_RETRIEVAL", raw)
     assert Settings.from_env().hybrid_retrieval is expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("1", True),
+        ("true", True),
+        ("True", True),
+        ("yes", True),
+        ("0", False),
+        ("false", False),
+        ("", False),
+    ],
+)
+def test_multi_query_retrieval_flag_parsing(monkeypatch, tmp_path, raw, expected):
+    monkeypatch.chdir(tmp_path)
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("MULTI_QUERY_RETRIEVAL", raw)
+    assert Settings.from_env().multi_query_retrieval is expected
 
 
 @pytest.mark.parametrize("key", ["TOP_K", "CHUNK_SIZE", "CHUNK_OVERLAP"])

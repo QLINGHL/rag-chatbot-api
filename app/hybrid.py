@@ -81,9 +81,35 @@ def bm25_scores(query_tokens: Sequence[str], docs: Sequence[Dict]) -> Dict[str, 
     return scores
 
 
-def _ranks(ranked_ids: Sequence[str]) -> Dict[str, int]:
-    """1-based rank per id, in the order given."""
-    return {cid: i + 1 for i, cid in enumerate(ranked_ids)}
+def rrf_fuse_many(
+    rankings: Sequence[Sequence[str]],
+    top_k: int,
+    k: int = RRF_K,
+) -> List[Dict[str, float]]:
+    """Fuse N ranked id lists with Reciprocal Rank Fusion.
+
+    Each list contributes ``1 / (k + rank)`` per id (rank is 1-based within
+    that list); an id's fused score is the sum over the lists it appears
+    in. Ties break by first appearance across the lists, in order, so the
+    result is deterministic. This generalises :func:`rrf_fuse` from two
+    rankings (vector + BM25) to any number — multi-query retrieval fuses
+    one ranking per query variant.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1.")
+    fused: Dict[str, float] = {}
+    first_seen: Dict[str, int] = {}
+    for ranking in rankings:
+        for rank, cid in enumerate(ranking, start=1):
+            fused[cid] = fused.get(cid, 0.0) + 1 / (k + rank)
+            if cid not in first_seen:
+                first_seen[cid] = len(first_seen)
+    return [
+        {"id": cid, "score": score}
+        for cid, score in sorted(
+            fused.items(), key=lambda kv: (-kv[1], first_seen[kv[0]])
+        )[:top_k]
+    ]
 
 
 def rrf_fuse(
@@ -100,16 +126,4 @@ def rrf_fuse(
     fusion: a keyword-only match can rescue a chunk the vector
     ranking missed (and vice versa).
     """
-    if top_k < 1:
-        raise ValueError("top_k must be at least 1.")
-    vec_ranks = _ranks(vector_ranked_ids)
-    bm_ranks = _ranks(bm25_ranked_ids)
-    fused: Dict[str, float] = {}
-    for cid in set(vec_ranks) | set(bm_ranks):
-        fused[cid] = (1 / (k + vec_ranks[cid]) if cid in vec_ranks else 0) + (
-            1 / (k + bm_ranks[cid]) if cid in bm_ranks else 0
-        )
-    return [
-        {"id": cid, "score": score}
-        for cid, score in sorted(fused.items(), key=lambda kv: -kv[1])[:top_k]
-    ]
+    return rrf_fuse_many([vector_ranked_ids, bm25_ranked_ids], top_k, k=k)

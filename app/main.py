@@ -20,6 +20,7 @@ OpenAI-compatible API. Without it, the service runs fully offline: local
 hashing embeddings and an extractive answer built from the top chunk.
 """
 
+import functools
 import httpx
 from typing import Optional
 
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .documents import extract_text, is_supported
 from .embeddings import get_embedder
+from .multiquery import llm_rephrasings
 from .rag import RagStore, validate_tenant_id
 
 app = FastAPI(
@@ -51,6 +53,12 @@ class ChatRequest(BaseModel):
     # it for this request. Hybrid fuses vector search with BM25 keyword
     # search (RRF), which helps exact-term questions vector search misses.
     hybrid: Optional[bool] = None
+    # Same pattern for multi-query retrieval (MULTI_QUERY_RETRIEVAL):
+    # expand the question into variants and fuse the per-variant rankings
+    # with RRF, which helps when one phrasing misses the answering chunk.
+    # With a chat API key configured the variants are LLM rephrasings;
+    # offline they are the original question plus a keyword-only form.
+    multi_query: Optional[bool] = None
 
 
 def build_prompt(question: str, contexts) -> tuple:
@@ -112,6 +120,7 @@ def health():
         "llm_configured": bool(settings.openai_api_key),
         "chat_model": settings.chat_model if settings.openai_api_key else None,
         "hybrid_retrieval": settings.hybrid_retrieval,
+        "multi_query_retrieval": settings.multi_query_retrieval,
     }
 
 
@@ -178,14 +187,38 @@ def chat(tenant_id: str, req: ChatRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     hybrid = settings.hybrid_retrieval if req.hybrid is None else req.hybrid
-    contexts = store.search(tenant_id, req.question, req.top_k, hybrid=hybrid)
+    multi_query = (
+        settings.multi_query_retrieval
+        if req.multi_query is None
+        else req.multi_query
+    )
+    # LLM rephrasings only when a key is configured; otherwise the store
+    # expands offline (original question + keyword-only variant).
+    expander = (
+        functools.partial(llm_rephrasings, settings=settings)
+        if multi_query and settings.openai_api_key
+        else None
+    )
+    contexts = store.search(
+        tenant_id,
+        req.question,
+        req.top_k,
+        hybrid=hybrid,
+        multi_query=multi_query,
+        query_expander=expander,
+    )
     answer, mode = generate_answer(req.question, contexts)
+    parts = []
+    if hybrid:
+        parts.append("hybrid")
+    if multi_query:
+        parts.append("multi-query")
     return {
         "tenant_id": tenant_id,
         "question": req.question,
         "answer": answer,
         "mode": mode,
-        "retrieval": "hybrid" if hybrid else "vector",
+        "retrieval": "+".join(parts) if parts else "vector",
         "sources": contexts,
     }
 

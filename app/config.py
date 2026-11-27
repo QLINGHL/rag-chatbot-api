@@ -40,6 +40,11 @@ class Settings:
     # via Reciprocal Rank Fusion (same scheme as eaap-agent-platform).
     # Off by default; can also be enabled per chat request.
     hybrid_retrieval: bool = False
+    # Multi-query retrieval: expand one question into up to 3 variants
+    # (LLM rephrasings when a key is configured, otherwise a keyword-only
+    # variant) and fuse the per-variant rankings with RRF. Off by
+    # default; can also be enabled per chat request.
+    multi_query_retrieval: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -59,6 +64,10 @@ class Settings:
             chunk_size=int(os.environ.get("CHUNK_SIZE", "600")),
             chunk_overlap=int(os.environ.get("CHUNK_OVERLAP", "120")),
             hybrid_retrieval=os.environ.get("HYBRID_RETRIEVAL", "").lower()
+            in ("1", "true", "yes"),
+            multi_query_retrieval=os.environ.get(
+                "MULTI_QUERY_RETRIEVAL", ""
+            ).lower()
             in ("1", "true", "yes"),
         )
 

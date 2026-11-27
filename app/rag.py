@@ -24,7 +24,8 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from .hybrid import bm25_scores, rrf_fuse, tokenize
+from .hybrid import bm25_scores, rrf_fuse, rrf_fuse_many, tokenize
+from .multiquery import DEFAULT_NUM_VARIANTS, expand_query
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -184,7 +185,14 @@ class RagStore:
         return corpus
 
     def search(
-        self, tenant_id: str, query: str, top_k: int, hybrid: bool = False
+        self,
+        tenant_id: str,
+        query: str,
+        top_k: int,
+        hybrid: bool = False,
+        multi_query: bool = False,
+        num_variants: int = DEFAULT_NUM_VARIANTS,
+        query_expander=None,
     ) -> List[Dict]:
         """Retrieve the top-k chunks for a query.
 
@@ -195,8 +203,21 @@ class RagStore:
         the vector ranking missed. Hybrid hits additionally carry
         ``vector_score`` / ``bm25_score`` (``None`` when a chunk only
         ranked on the other side).
+
+        With ``multi_query=True``, the question is first expanded into up
+        to ``num_variants`` variants (see :mod:`app.multiquery`), each
+        variant is retrieved the same way, and the per-variant rankings
+        are fused with RRF. ``query_expander`` is an optional callable
+        ``(question, count) -> list[str]`` supplying LLM rephrasings; with
+        none given the expansion is the deterministic offline one. Hits
+        additionally carry ``matched_queries`` — how many variants ranked
+        the chunk in their candidate pool.
         """
         name = self.ensure_collection(tenant_id)
+        if multi_query:
+            return self._multi_query_search(
+                name, query, top_k, hybrid, num_variants, query_expander
+            )
         vector = self._embedder.embed([query])[0].tolist()
         if not hybrid:
             return [
@@ -242,6 +263,88 @@ class RagStore:
                     ),
                 }
             )
+        return out
+
+    def _multi_query_search(
+        self,
+        name: str,
+        query: str,
+        top_k: int,
+        hybrid: bool,
+        num_variants: int,
+        query_expander,
+    ) -> List[Dict]:
+        """Expand ``query`` into variants, retrieve each one, fuse with RRF.
+
+        The corpus is scrolled once and shared across variants (it does
+        not depend on the query). Per-variant scores are reported as the
+        best value across variants, so a chunk rescued by a rephrasing
+        still shows how strongly it matched.
+        """
+        queries = expand_query(
+            query, num_variants=num_variants, llm_expand=query_expander
+        )
+        candidate_limit = max(top_k * 2, 20)
+        corpus = self._scroll_corpus(name) if hybrid else []
+        by_id: Dict[str, Dict] = {doc["id"]: doc for doc in corpus}
+        rankings: List[List[str]] = []
+        vec_scores: Dict[str, float] = {}
+        bm25_best: Dict[str, float] = {}
+        for variant in queries:
+            vector = self._embedder.embed([variant])[0].tolist()
+            vec_hits = self._vector_search(name, vector, candidate_limit)
+            for hit in vec_hits:
+                by_id.setdefault(hit["id"], hit)
+                prev = vec_scores.get(hit["id"])
+                if prev is None or hit["score"] > prev:
+                    vec_scores[hit["id"]] = hit["score"]
+            if hybrid:
+                bm25 = bm25_scores(tokenize(variant), corpus)
+                bm25_ranked = [
+                    cid for cid, _ in sorted(bm25.items(), key=lambda kv: -kv[1])
+                ]
+                for cid, score in bm25.items():
+                    prev = bm25_best.get(cid)
+                    if prev is None or score > prev:
+                        bm25_best[cid] = score
+                ranked = [
+                    entry["id"]
+                    for entry in rrf_fuse(
+                        [hit["id"] for hit in vec_hits],
+                        bm25_ranked,
+                        top_k=candidate_limit,
+                    )
+                ]
+            else:
+                ranked = [hit["id"] for hit in vec_hits]
+            rankings.append(ranked)
+        fused = rrf_fuse_many(rankings, top_k=top_k)
+        matched: Dict[str, int] = {}
+        for ranking in rankings:
+            for cid in ranking:
+                matched[cid] = matched.get(cid, 0) + 1
+        out = []
+        for entry in fused:
+            hit = by_id[entry["id"]]
+            item: Dict = {
+                "text": hit["text"],
+                "source": hit.get("source"),
+                "chunk_index": hit.get("chunk_index"),
+                "score": round(entry["score"], 6),
+                "matched_queries": matched[entry["id"]],
+            }
+            if hybrid:
+                item["vector_score"] = (
+                    round(vec_scores[entry["id"]], 6)
+                    if entry["id"] in vec_scores
+                    else None
+                )
+                item["bm25_score"] = (
+                    round(bm25_best[entry["id"]], 4)
+                    if entry["id"] in bm25_best
+                    else None
+                )
+            out.append(item)
         return out
 
     def count(self, tenant_id: str) -> int:

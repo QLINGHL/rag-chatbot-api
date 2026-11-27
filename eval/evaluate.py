@@ -5,6 +5,7 @@ Usage (fully offline, no API key needed)::
     python eval/evaluate.py
     python eval/evaluate.py --top-k 2 --output eval/results.json
     python eval/evaluate.py --hybrid --output eval/results-hybrid.json
+    python eval/evaluate.py --multi-query --output eval/results-multiquery.json
 
 What it measures
 -----------------
@@ -92,7 +93,8 @@ def score_results(per_question, top_k):
     }
 
 
-def run_evaluation(client, qa_set, document_path, top_k=4, hybrid=False):
+def run_evaluation(client, qa_set, document_path, top_k=4, hybrid=False,
+                   multi_query=False):
     """Upload ``document_path`` for a fresh tenant, ask every question,
     and return ``{"summary": ..., "results": [...]}``."""
     if top_k < 1:
@@ -112,7 +114,12 @@ def run_evaluation(client, qa_set, document_path, top_k=4, hybrid=False):
     for entry in qa_set:
         chat = client.post(
             f"/tenants/{tenant}/chat",
-            json={"question": entry["question"], "top_k": top_k, "hybrid": hybrid},
+            json={
+                "question": entry["question"],
+                "top_k": top_k,
+                "hybrid": hybrid,
+                "multi_query": multi_query,
+            },
         )
         if chat.status_code != 200:
             results.append({**entry, "rank": None, "error": chat.text})
@@ -139,6 +146,9 @@ def main(argv=None):
     parser.add_argument("--top-k", type=int, default=4)
     parser.add_argument("--hybrid", action="store_true",
                         help="Ask with hybrid (vector + BM25, RRF) retrieval.")
+    parser.add_argument("--multi-query", action="store_true",
+                        help="Ask with multi-query retrieval (question "
+                        "expanded into variants, rankings fused by RRF).")
     parser.add_argument("--output", default=None, help="Write the full JSON report here.")
     args = parser.parse_args(argv)
 
@@ -160,16 +170,19 @@ def main(argv=None):
 
     health = TestClient(app).get("/health").json()
     report = run_evaluation(
-        TestClient(app), qa_set, args.document, top_k=args.top_k, hybrid=args.hybrid
+        TestClient(app), qa_set, args.document, top_k=args.top_k,
+        hybrid=args.hybrid, multi_query=args.multi_query,
     )
     report["top_k"] = args.top_k
     report["hybrid"] = args.hybrid
+    report["multi_query"] = args.multi_query
     report["embedder"] = health.get("embedder")
     report["document"] = os.path.basename(args.document)
 
     summary = report["summary"]
     print(f"document: {report['document']}  embedder: {report['embedder']}  "
-          f"top_k: {args.top_k}  hybrid: {args.hybrid}")
+          f"top_k: {args.top_k}  hybrid: {args.hybrid}  "
+          f"multi_query: {args.multi_query}")
     print(f"questions: {summary['total']}  hit@1: {summary['hit@1']:.2f}  "
           f"hit@{args.top_k}: {summary['hit@k']:.2f}  mrr: {summary['mrr']:.3f}  "
           f"misses: {summary['misses']}")

@@ -32,6 +32,14 @@ Runs in two modes:
   Hybrid hits also report `vector_score` / `bm25_score`. On the sample
   handbook benchmark it lifts hit@1 from 0.92 to 1.00 (see
   `eval/evaluate.py --hybrid`).
+- 🔁 **Multi-query retrieval (optional)** — one question is expanded into
+  up to 3 variants (LLM rephrasings when a chat API key is configured,
+  otherwise the original question plus a keyword-only form) and the
+  per-variant rankings are fused with RRF, so a chunk one phrasing misses
+  can be rescued by another. Enable per request with `"multi_query": true`
+  on `/chat`, or globally with `MULTI_QUERY_RETRIEVAL=1`; it combines with
+  hybrid (`"retrieval": "hybrid+multi-query"`). Hits report
+  `matched_queries` — how many variants ranked the chunk.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -40,8 +48,9 @@ Runs in two modes:
   server, wired together out of the box.
 - ✅ **Tested** — a pytest suite (`tests/`) covers health, upload/retrieval
   correctness, PDF ingestion, per-document management (list + delete),
-  tenant isolation, hybrid retrieval (BM25 + RRF) and input validation —
-  all fully offline.
+  tenant isolation, hybrid retrieval (BM25 + RRF), multi-query retrieval
+  (query expansion + N-way RRF fusion) and input validation — all fully
+  offline.
   `test_smoke.py` remains as a quick script-style check.
 
 ## Tech Stack
@@ -65,6 +74,7 @@ rag-chatbot-api/
 │   ├── documents.py   # Text extraction for .txt / .md / .pdf uploads
 │   ├── rag.py         # Chunking + multi-tenant Qdrant store
 │   ├── hybrid.py      # BM25 keyword scoring + RRF fusion (mirrors EAAP)
+│   ├── multiquery.py  # Query expansion (LLM rephrasings / keyword form)
 │   ├── embeddings.py  # OpenAI embedder + offline hashing embedder
 │   └── config.py      # Env-based settings (with .env support)
 ├── sample_docs/
@@ -151,6 +161,7 @@ sample handbook, each with the answer phrase its chunk must contain.
 python eval/evaluate.py
 python eval/evaluate.py --top-k 2 --output eval/results.json
 python eval/evaluate.py --hybrid --output eval/results-hybrid.json
+python eval/evaluate.py --multi-query --output eval/results-multiquery.json
 ```
 
 It uploads the sample document, asks every question through the real
@@ -158,7 +169,14 @@ It uploads the sample document, asks every question through the real
 with the offline hashing embedder (2026-11-01): 12 questions, hit@1 0.92,
 hit@4 1.00, MRR 0.958 — only the password question ranked 2nd, the rest
 ranked 1st. With `--hybrid` (2026-11-05): hit@1 1.00, hit@4 1.00,
-MRR 1.000 — the password question now ranks 1st. The report file is a run
+MRR 1.000 — the password question now ranks 1st. With `--multi-query`
+alone (2026-11-27): hit@1 0.92, MRR 0.958 — no change on this set, which
+is already near-saturated and whose questions are phrased close to the
+document text; the offline keyword variant adds no new ranking signal
+here. With `--hybrid --multi-query`: hit@1 1.00, MRR 1.000. The
+multi-query gain on paraphrased questions is covered by the store-level
+rescue test in `tests/test_multiquery.py` (a chunk the original question
+ranks 2nd is lifted to 1st by its variants). The report file is a run
 artifact and is not committed.
 
 ### Demo with curl
@@ -236,10 +254,12 @@ curl -X POST http://localhost:8000/tenants/acme/chat \
 
 `mode` is `llm` when a chat API key is configured, and
 `extractive-fallback` in offline mode. `sources` always shows exactly which
-chunks grounded the answer. `retrieval` is `vector` by default, or `hybrid`
-when hybrid retrieval is on for the request; hybrid hits additionally carry
-`vector_score` and `bm25_score` (either may be `null` when the chunk only
-ranked on the other side).
+chunks grounded the answer. `retrieval` is `vector` by default, `hybrid`
+when hybrid retrieval is on for the request, `multi-query` when multi-query
+retrieval is on, or `hybrid+multi-query` when both are on; hybrid hits
+additionally carry `vector_score` and `bm25_score` (either may be `null`
+when the chunk only ranked on the other side), and multi-query hits carry
+`matched_queries` (how many query variants ranked the chunk).
 
 ### `GET /tenants/{tenant_id}/documents` · `DELETE /tenants/{tenant_id}/documents/{filename}`
 
@@ -266,6 +286,7 @@ Chunk count for a tenant, and dropping a tenant's whole collection.
 | `CHUNK_SIZE`      | `600`                        | Default chunk size in characters (overridable per upload) |
 | `CHUNK_OVERLAP`   | `120`                        | Default chunk overlap in characters; must be smaller than `CHUNK_SIZE` |
 | `HYBRID_RETRIEVAL`| *(empty = off)*              | `1`/`true` enables hybrid (vector + BM25, RRF) retrieval by default; per-request `"hybrid"` overrides it |
+| `MULTI_QUERY_RETRIEVAL`| *(empty = off)*         | `1`/`true` enables multi-query retrieval by default (question expanded into up to 3 variants, rankings fused by RRF); per-request `"multi_query"` overrides it |
 
 > Note: a tenant's collection is created with the vector size of the
 > embedder active at first upload. If you switch embedders (e.g. from the
