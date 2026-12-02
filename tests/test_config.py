@@ -25,6 +25,8 @@ ENV_VARS = {
     "CHUNK_OVERLAP": ("chunk_overlap", "50", 50),
     "HYBRID_RETRIEVAL": ("hybrid_retrieval", "true", True),
     "MULTI_QUERY_RETRIEVAL": ("multi_query_retrieval", "true", True),
+    "CHAT_HISTORY_ENABLED": ("chat_history_enabled", "false", False),
+    "CHAT_HISTORY_TURNS": ("chat_history_turns", "2", 2),
 }
 
 # The defaults users see when a variable is unset (must match config.py
@@ -41,6 +43,8 @@ DOCUMENTED_DEFAULTS = {
     "CHUNK_OVERLAP": 120,
     "HYBRID_RETRIEVAL": False,
     "MULTI_QUERY_RETRIEVAL": False,
+    "CHAT_HISTORY_ENABLED": True,
+    "CHAT_HISTORY_TURNS": 4,
 }
 
 
@@ -133,6 +137,25 @@ def test_multi_query_retrieval_flag_parsing(monkeypatch, tmp_path, raw, expected
     _clear_env(monkeypatch)
     monkeypatch.setenv("MULTI_QUERY_RETRIEVAL", raw)
     assert Settings.from_env().multi_query_retrieval is expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("1", True),
+        ("true", True),
+        ("True", True),
+        ("yes", True),
+        ("0", False),
+        ("false", False),
+        ("", True),  # default-on: unset/empty means history stays on
+    ],
+)
+def test_chat_history_enabled_flag_parsing(monkeypatch, tmp_path, raw, expected):
+    monkeypatch.chdir(tmp_path)
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("CHAT_HISTORY_ENABLED", raw)
+    assert Settings.from_env().chat_history_enabled is expected
 
 
 @pytest.mark.parametrize("key", ["TOP_K", "CHUNK_SIZE", "CHUNK_OVERLAP"])

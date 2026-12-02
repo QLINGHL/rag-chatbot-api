@@ -40,6 +40,14 @@ Runs in two modes:
   on `/chat`, or globally with `MULTI_QUERY_RETRIEVAL=1`; it combines with
   hybrid (`"retrieval": "hybrid+multi-query"`). Hits report
   `matched_queries` — how many variants ranked the chunk.
+- 💬 **Multi-turn chat (optional, on by default)** — the last
+  `CHAT_HISTORY_TURNS` (default 4) turns per tenant are kept in memory
+  and included in the LLM prompt, so follow-ups ("and the second one?")
+  resolve against earlier turns. A request can pass its own `"history"`
+  (list of `{"role", "content"}`) for one call, or set
+  `"history_enabled": false` to skip memory; clear a tenant's history
+  with `DELETE /tenants/{tenant_id}/history`. The offline extractive
+  answer ignores history. History is per-tenant, like the collections.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -49,8 +57,9 @@ Runs in two modes:
 - ✅ **Tested** — a pytest suite (`tests/`) covers health, upload/retrieval
   correctness, PDF ingestion, per-document management (list + delete),
   tenant isolation, hybrid retrieval (BM25 + RRF), multi-query retrieval
-  (query expansion + N-way RRF fusion) and input validation — all fully
-  offline.
+  (query expansion + N-way RRF fusion), multi-turn chat history
+  (per-tenant memory, explicit history, opt-out, clear endpoint) and
+  input validation — all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
 ## Tech Stack
@@ -261,6 +270,30 @@ additionally carry `vector_score` and `bm25_score` (either may be `null`
 when the chunk only ranked on the other side), and multi-query hits carry
 `matched_queries` (how many query variants ranked the chunk).
 
+Multi-turn: the response also reports `history_turns` — how many prior
+turns were included in the prompt. By default the API keeps the last
+`CHAT_HISTORY_TURNS` (4) turns per tenant in memory and reuses them on
+the next call. A request can instead pass its own history for that one
+call:
+
+```bash
+curl -X POST http://localhost:8000/tenants/acme/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question": "And what about exchanges?", "history": [{"role": "user", "content": "How many days do customers have to request a refund?"}, {"role": "assistant", "content": "30 days."}]}'
+```
+
+History only enters the prompt sent to the LLM; the offline extractive
+answer is unchanged by it. To stop the server keeping history, set
+`CHAT_HISTORY_ENABLED=0` globally or `"history_enabled": false` on a
+request (that turn is then neither read from nor written to memory).
+Clear a tenant's stored history without touching its documents:
+
+```bash
+curl -X DELETE http://localhost:8000/tenants/acme/history
+```
+
+Deleting a tenant (`DELETE /tenants/{tenant_id}`) also clears its history.
+
 ### `GET /tenants/{tenant_id}/documents` · `DELETE /tenants/{tenant_id}/documents/{filename}`
 
 List the documents a tenant has indexed (each entry: filename + chunk
@@ -287,6 +320,8 @@ Chunk count for a tenant, and dropping a tenant's whole collection.
 | `CHUNK_OVERLAP`   | `120`                        | Default chunk overlap in characters; must be smaller than `CHUNK_SIZE` |
 | `HYBRID_RETRIEVAL`| *(empty = off)*              | `1`/`true` enables hybrid (vector + BM25, RRF) retrieval by default; per-request `"hybrid"` overrides it |
 | `MULTI_QUERY_RETRIEVAL`| *(empty = off)*         | `1`/`true` enables multi-query retrieval by default (question expanded into up to 3 variants, rankings fused by RRF); per-request `"multi_query"` overrides it |
+| `CHAT_HISTORY_ENABLED`| *(empty = on)*             | `0`/`false` turns off per-tenant in-memory chat history globally; per-request `"history_enabled"` overrides it |
+| `CHAT_HISTORY_TURNS`| `4`                          | How many prior turns (user question + assistant answer) are kept per tenant and included in the LLM prompt; older turns are dropped |
 
 > Note: a tenant's collection is created with the vector size of the
 > embedder active at first upload. If you switch embedders (e.g. from the

@@ -45,6 +45,12 @@ class Settings:
     # variant) and fuse the per-variant rankings with RRF. Off by
     # default; can also be enabled per chat request.
     multi_query_retrieval: bool = False
+    # Multi-turn chat history: keep the last N turns per tenant in
+    # memory and include them in the LLM prompt, so follow-up questions
+    # ("and what about the second one?") resolve against earlier turns.
+    # On by default; the offline extractive answer ignores history.
+    chat_history_enabled: bool = True
+    chat_history_turns: int = 4
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -69,7 +75,19 @@ class Settings:
                 "MULTI_QUERY_RETRIEVAL", ""
             ).lower()
             in ("1", "true", "yes"),
+            # Default-on flag: unset/empty means on; only an explicit
+            # 0/false/no turns history off.
+            chat_history_enabled=_env_flag("CHAT_HISTORY_ENABLED", True),
+            chat_history_turns=int(os.environ.get("CHAT_HISTORY_TURNS", "4")),
         )
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Parse an on/off env flag; unset or empty returns ``default``."""
+    raw = os.environ.get(name, "")
+    if raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes")
 
 
 settings = Settings.from_env()

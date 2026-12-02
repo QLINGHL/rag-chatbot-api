@@ -7,6 +7,10 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
   Qdrant collection.
 * POST /tenants/{tenant_id}/chat      - ask a question; the top-k chunks from
   the tenant's collection are retrieved and used to build the LLM prompt.
+  The last few turns of this tenant's conversation are included as
+  context (in-memory, per tenant; see DELETE .../history to clear it).
+* DELETE /tenants/{tenant_id}/history - clear a tenant's stored chat
+  history without touching its documents.
 * GET  /tenants/{tenant_id}/documents - list the documents the tenant has
   indexed (filename + chunk count each).
 * DELETE /tenants/{tenant_id}/documents/{filename} - remove one document's
@@ -22,7 +26,7 @@ hashing embeddings and an extractive answer built from the top chunk.
 
 import functools
 import httpx
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -30,6 +34,12 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .documents import extract_text, is_supported
 from .embeddings import get_embedder
+from .history import (
+    MAX_MESSAGE_CHARS,
+    ConversationHistory,
+    format_history,
+    trim_history,
+)
 from .multiquery import llm_rephrasings
 from .rag import RagStore, validate_tenant_id
 
@@ -45,6 +55,15 @@ store = RagStore(
     qdrant_path=settings.qdrant_path,
 )
 
+# Per-tenant in-memory chat history (multi-turn context). Cleared with
+# the tenant; never persisted to disk.
+history_store = ConversationHistory(max_turns=settings.chat_history_turns)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
+
 
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1)
@@ -59,9 +78,18 @@ class ChatRequest(BaseModel):
     # With a chat API key configured the variants are LLM rephrasings;
     # offline they are the original question plus a keyword-only form.
     multi_query: Optional[bool] = None
+    # Prior turns for this conversation, oldest first. When given, these
+    # replace the server-side memory for this one call; when omitted, the
+    # tenant's stored history is used (if history is enabled). At most
+    # CHAT_HISTORY_TURNS turns are kept — older ones are dropped.
+    history: Optional[list[ChatMessage]] = Field(default=None, max_length=20)
+    # None = fall back to the CHAT_HISTORY_ENABLED setting; True/False
+    # override it for this request. False means: no stored history is
+    # read for this call and this turn is not recorded.
+    history_enabled: Optional[bool] = None
 
 
-def build_prompt(question: str, contexts) -> tuple:
+def build_prompt(question: str, contexts, history=None) -> tuple:
     context_text = "\n\n".join(
         f"[{i + 1}] (source: {c['source']})\n{c['text']}"
         for i, c in enumerate(contexts)
@@ -71,13 +99,22 @@ def build_prompt(question: str, contexts) -> tuple:
         "the context below. If the answer is not in the context, say you "
         "don't know. Cite sources like [1], [2] where relevant."
     )
-    user = f"Context:\n{context_text}\n\nQuestion: {question}"
-    return system, user
+    user_parts = [f"Context:\n{context_text}"]
+    if history:
+        user_parts.append(
+            "Conversation so far:\n" + format_history(history)
+        )
+    user_parts.append(f"Question: {question}")
+    return system, "\n\n".join(user_parts)
 
 
-def generate_answer(question: str, contexts) -> tuple:
+def generate_answer(question: str, contexts, history=None) -> tuple:
     """Return (answer, mode). Uses the chat API when a key is configured,
-    otherwise falls back to an extractive answer from the top chunk."""
+    otherwise falls back to an extractive answer from the top chunk.
+
+    History only enters the LLM prompt: the offline extractive fallback
+    answers from the top retrieved chunk exactly as before.
+    """
     if not contexts:
         return (
             "I don't have any documents for this tenant yet, so I can't "
@@ -85,17 +122,17 @@ def generate_answer(question: str, contexts) -> tuple:
             "no-context",
         )
     if settings.openai_api_key:
-        system, user = build_prompt(question, contexts)
+        system, user = build_prompt(question, contexts, history=history)
+        messages = [{"role": "system", "content": system}]
+        messages.extend(history or [])
+        messages.append({"role": "user", "content": user})
         try:
             resp = httpx.post(
                 f"{settings.openai_base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.openai_api_key}"},
                 json={
                     "model": settings.chat_model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
+                    "messages": messages,
                     "temperature": 0.2,
                 },
                 timeout=60.0,
@@ -121,6 +158,8 @@ def health():
         "chat_model": settings.chat_model if settings.openai_api_key else None,
         "hybrid_retrieval": settings.hybrid_retrieval,
         "multi_query_retrieval": settings.multi_query_retrieval,
+        "chat_history_enabled": settings.chat_history_enabled,
+        "chat_history_turns": settings.chat_history_turns,
     }
 
 
@@ -207,7 +246,24 @@ def chat(tenant_id: str, req: ChatRequest):
         multi_query=multi_query,
         query_expander=expander,
     )
-    answer, mode = generate_answer(req.question, contexts)
+    history_enabled = (
+        settings.chat_history_enabled
+        if req.history_enabled is None
+        else req.history_enabled
+    )
+    if req.history is not None:
+        # Caller-supplied history replaces stored memory for this call.
+        history = trim_history(
+            [msg.model_dump() for msg in req.history],
+            settings.chat_history_turns,
+        )
+    elif history_enabled:
+        history = history_store.get(tenant_id)
+    else:
+        history = []
+    answer, mode = generate_answer(req.question, contexts, history=history)
+    if history_enabled:
+        history_store.add(tenant_id, req.question, answer)
     parts = []
     if hybrid:
         parts.append("hybrid")
@@ -219,7 +275,22 @@ def chat(tenant_id: str, req: ChatRequest):
         "answer": answer,
         "mode": mode,
         "retrieval": "+".join(parts) if parts else "vector",
+        "history_turns": sum(1 for m in history if m["role"] == "user"),
         "sources": contexts,
+    }
+
+
+@app.delete("/tenants/{tenant_id}/history")
+def clear_history(tenant_id: str):
+    try:
+        validate_tenant_id(tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    cleared = history_store.clear(tenant_id)
+    return {
+        "tenant_id": tenant_id,
+        "history_cleared": True,
+        "turns_cleared": cleared,
     }
 
 
@@ -272,4 +343,5 @@ def delete_tenant(tenant_id: str):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     store.drop_tenant(tenant_id)
+    history_store.clear(tenant_id)
     return {"tenant_id": tenant_id, "deleted": True}
