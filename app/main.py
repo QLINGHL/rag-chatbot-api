@@ -9,6 +9,8 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
   the tenant's collection are retrieved and used to build the LLM prompt.
   The last few turns of this tenant's conversation are included as
   context (in-memory, per tenant; see DELETE .../history to clear it).
+  Pass ``"documents": ["file.txt"]`` to restrict retrieval to those
+  uploaded documents (vector, hybrid and multi-query paths alike).
 * DELETE /tenants/{tenant_id}/history - clear a tenant's stored chat
   history without touching its documents.
 * GET  /tenants/{tenant_id}/documents - list the documents the tenant has
@@ -87,6 +89,11 @@ class ChatRequest(BaseModel):
     # override it for this request. False means: no stored history is
     # read for this call and this turn is not recorded.
     history_enabled: Optional[bool] = None
+    # Optional list of uploaded filenames to restrict retrieval to. Only
+    # chunks whose ``source`` payload is one of these are searched —
+    # vector, hybrid and multi-query paths alike. Omitted (or empty) means
+    # no restriction. Names that were never uploaded match nothing.
+    documents: Optional[list[str]] = Field(default=None, max_length=20)
 
 
 def build_prompt(question: str, contexts, history=None) -> tuple:
@@ -238,6 +245,19 @@ def chat(tenant_id: str, req: ChatRequest):
         if multi_query and settings.openai_api_key
         else None
     )
+    # Normalize the document filter: strip whitespace, drop empties and
+    # duplicates (order kept); an empty result means "no restriction".
+    documents = None
+    if req.documents:
+        seen: set[str] = set()
+        documents = []
+        for name in req.documents:
+            name = name.strip()
+            if name and name not in seen:
+                seen.add(name)
+                documents.append(name)
+        if not documents:
+            documents = None
     contexts = store.search(
         tenant_id,
         req.question,
@@ -245,6 +265,7 @@ def chat(tenant_id: str, req: ChatRequest):
         hybrid=hybrid,
         multi_query=multi_query,
         query_expander=expander,
+        documents=documents,
     )
     history_enabled = (
         settings.chat_history_enabled
@@ -275,6 +296,7 @@ def chat(tenant_id: str, req: ChatRequest):
         "answer": answer,
         "mode": mode,
         "retrieval": "+".join(parts) if parts else "vector",
+        "documents": documents,
         "history_turns": sum(1 for m in history if m["role"] == "user"),
         "sources": contexts,
     }

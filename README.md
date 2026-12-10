@@ -48,6 +48,14 @@ Runs in two modes:
   `"history_enabled": false` to skip memory; clear a tenant's history
   with `DELETE /tenants/{tenant_id}/history`. The offline extractive
   answer ignores history. History is per-tenant, like the collections.
+- 📄 **Per-document filter** — a `/chat` request can pass `"documents":
+  ["handbook.txt"]` to restrict retrieval to those uploaded files, so
+  a question is answered only from the documents it names. The filter
+  is a Qdrant `source` payload filter (the same predicate the delete
+  endpoint uses): it applies to the vector search and to the hybrid
+  BM25 corpus alike, and to every multi-query variant. Unknown names
+  match nothing; an omitted or empty list means no restriction. The
+  response echoes the applied filter in `"documents"`.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -58,8 +66,9 @@ Runs in two modes:
   correctness, PDF ingestion, per-document management (list + delete),
   tenant isolation, hybrid retrieval (BM25 + RRF), multi-query retrieval
   (query expansion + N-way RRF fusion), multi-turn chat history
-  (per-tenant memory, explicit history, opt-out, clear endpoint) and
-  input validation — all fully offline.
+  (per-tenant memory, explicit history, opt-out, clear endpoint),
+  per-document retrieval filter (vector / hybrid / multi-query paths,
+  unknown names, empty list) and input validation — all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
 ## Tech Stack
@@ -291,6 +300,21 @@ Clear a tenant's stored history without touching its documents:
 ```bash
 curl -X DELETE http://localhost:8000/tenants/acme/history
 ```
+
+To answer only from specific documents, pass their filenames:
+
+```bash
+curl -X POST http://localhost:8000/tenants/acme/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question": "How many days do customers have to request a refund?", "documents": ["northwind_handbook.txt"]}'
+```
+
+The filter restricts the vector search, the hybrid BM25 corpus and every
+multi-query variant to those documents, so no chunk from another document
+can ground the answer; it combines with `"hybrid"` and `"multi_query"`.
+The response echoes the applied filter in `"documents"` (`null` when
+unrestricted). A name that was never uploaded matches nothing, so a
+filter listing only unknown names returns `"mode": "no-context"`.
 
 Deleting a tenant (`DELETE /tenants/{tenant_id}`) also clears its history.
 

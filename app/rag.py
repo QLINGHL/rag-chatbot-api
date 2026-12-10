@@ -19,6 +19,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchAny,
     MatchValue,
     PointStruct,
     VectorParams,
@@ -40,6 +41,23 @@ def validate_tenant_id(tenant_id: str) -> str:
 
 def collection_name(tenant_id: str) -> str:
     return f"tenant_{tenant_id.lower()}"
+
+
+def source_filter(documents) -> Filter | None:
+    """Qdrant payload filter restricting hits to the given document names.
+
+    Returns ``None`` when ``documents`` is empty/``None`` (no restriction).
+    Names are deduplicated and stripped of surrounding whitespace;
+    the filter matches the ``source`` payload that
+    :meth:`RagStore.add_document` writes per chunk — the same predicate
+    :meth:`RagStore.delete_document` uses.
+    """
+    names = sorted({d.strip() for d in (documents or []) if d and d.strip()})
+    if not names:
+        return None
+    return Filter(
+        must=[FieldCondition(key="source", match=MatchAny(any=names))]
+    )
 
 
 def chunk_text(text: str, chunk_size: int = 600, overlap: int = 120) -> List[str]:
@@ -136,16 +154,26 @@ class RagStore:
         self._client.upsert(collection_name=name, points=points)
         return len(points)
 
-    def _vector_search(self, name: str, vector, limit: int) -> List[Dict]:
-        """Vector search; returns hits with their Qdrant point id attached."""
+    def _vector_search(self, name: str, vector, limit: int, query_filter=None) -> List[Dict]:
+        """Vector search; returns hits with their Qdrant point id attached.
+
+        ``query_filter`` (a Qdrant ``Filter``) restricts the search to the
+        matching points — used to scope retrieval to selected documents.
+        """
         try:  # qdrant-client >= 1.10
             result = self._client.query_points(
-                collection_name=name, query=vector, limit=limit
+                collection_name=name,
+                query=vector,
+                limit=limit,
+                query_filter=query_filter,
             )
             hits = result.points
         except AttributeError:  # older clients
             hits = self._client.search(
-                collection_name=name, query_vector=vector, limit=limit
+                collection_name=name,
+                query_vector=vector,
+                limit=limit,
+                query_filter=query_filter,
             )
         return [
             {
@@ -158,8 +186,13 @@ class RagStore:
             for hit in hits
         ]
 
-    def _scroll_corpus(self, name: str) -> List[Dict]:
-        """All chunks of a collection (id + payload), for BM25 scoring."""
+    def _scroll_corpus(self, name: str, query_filter=None) -> List[Dict]:
+        """All chunks of a collection (id + payload), for BM25 scoring.
+
+        ``query_filter`` restricts the corpus to the matching points, so
+        hybrid retrieval over selected documents never scores chunks from
+        documents outside the filter.
+        """
         corpus: List[Dict] = []
         offset = None
         while True:
@@ -169,6 +202,7 @@ class RagStore:
                 offset=offset,
                 with_payload=True,
                 with_vectors=False,
+                scroll_filter=query_filter,
             )
             for record in records:
                 payload = record.payload or {}
@@ -193,8 +227,18 @@ class RagStore:
         multi_query: bool = False,
         num_variants: int = DEFAULT_NUM_VARIANTS,
         query_expander=None,
+        documents=None,
     ) -> List[Dict]:
         """Retrieve the top-k chunks for a query.
+
+        With ``documents`` given (a list of uploaded filenames), retrieval
+        is restricted to chunks of those documents: the vector search gets
+        a Qdrant ``source`` payload filter, and the hybrid BM25 corpus is
+        scrolled with the same filter, so chunks from other documents can
+        neither rank nor be fused in. Names that were never uploaded simply
+        match nothing; an empty list behaves like ``None`` (no restriction).
+        The restriction applies identically to the vector-only, hybrid and
+        multi-query paths.
 
         Vector-only by default (Qdrant cosine search). With ``hybrid=True``,
         BM25 keyword scores over the tenant's whole chunk corpus are fused
@@ -214,22 +258,29 @@ class RagStore:
         the chunk in their candidate pool.
         """
         name = self.ensure_collection(tenant_id)
+        query_filter = source_filter(documents)
         if multi_query:
             return self._multi_query_search(
-                name, query, top_k, hybrid, num_variants, query_expander
+                name,
+                query,
+                top_k,
+                hybrid,
+                num_variants,
+                query_expander,
+                query_filter,
             )
         vector = self._embedder.embed([query])[0].tolist()
         if not hybrid:
             return [
                 {k: v for k, v in hit.items() if k != "id"}
-                for hit in self._vector_search(name, vector, top_k)
+                for hit in self._vector_search(name, vector, top_k, query_filter)
             ]
 
         # Candidate pool wider than top_k: fusion needs both rankings to
         # see chunks the other side would have cut off.
         candidate_limit = max(top_k * 2, 20)
-        vec_hits = self._vector_search(name, vector, candidate_limit)
-        corpus = self._scroll_corpus(name)
+        vec_hits = self._vector_search(name, vector, candidate_limit, query_filter)
+        corpus = self._scroll_corpus(name, query_filter)
         bm25 = bm25_scores(tokenize(query), corpus)
         bm25_ranked = [
             cid for cid, _ in sorted(bm25.items(), key=lambda kv: -kv[1])
@@ -273,26 +324,29 @@ class RagStore:
         hybrid: bool,
         num_variants: int,
         query_expander,
+        query_filter=None,
     ) -> List[Dict]:
         """Expand ``query`` into variants, retrieve each one, fuse with RRF.
 
         The corpus is scrolled once and shared across variants (it does
         not depend on the query). Per-variant scores are reported as the
         best value across variants, so a chunk rescued by a rephrasing
-        still shows how strongly it matched.
+        still shows how strongly it matched. ``query_filter`` restricts
+        every per-variant vector search and the shared corpus to the
+        selected documents.
         """
         queries = expand_query(
             query, num_variants=num_variants, llm_expand=query_expander
         )
         candidate_limit = max(top_k * 2, 20)
-        corpus = self._scroll_corpus(name) if hybrid else []
+        corpus = self._scroll_corpus(name, query_filter) if hybrid else []
         by_id: Dict[str, Dict] = {doc["id"]: doc for doc in corpus}
         rankings: List[List[str]] = []
         vec_scores: Dict[str, float] = {}
         bm25_best: Dict[str, float] = {}
         for variant in queries:
             vector = self._embedder.embed([variant])[0].tolist()
-            vec_hits = self._vector_search(name, vector, candidate_limit)
+            vec_hits = self._vector_search(name, vector, candidate_limit, query_filter)
             for hit in vec_hits:
                 by_id.setdefault(hit["id"], hit)
                 prev = vec_scores.get(hit["id"])
