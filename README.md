@@ -56,6 +56,15 @@ Runs in two modes:
   BM25 corpus alike, and to every multi-query variant. Unknown names
   match nothing; an omitted or empty list means no restriction. The
   response echoes the applied filter in `"documents"`.
+- 🌈 **MMR diversity re-ranking (optional)** — pass `"mmr_lambda": 0.5`
+  (0–1) on `/chat` and the final top-k is picked by Maximal Marginal
+  Relevance from a `2 * top_k` candidate pool:
+  `lambda * relevance - (1 - lambda) * max TF-cosine to already-picked
+  chunks`, so near-duplicate chunks stop crowding out diverse ones.
+  `1` is pure relevance (original order), `0` is pure diversity after
+  the top hit. It combines with hybrid, multi-query and the document
+  filter; hits carry `mmr_score` and the response echoes `mmr_lambda`.
+  Omitted = off, behaviour unchanged.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -68,7 +77,9 @@ Runs in two modes:
   (query expansion + N-way RRF fusion), multi-turn chat history
   (per-tenant memory, explicit history, opt-out, clear endpoint),
   per-document retrieval filter (vector / hybrid / multi-query paths,
-  unknown names, empty list) and input validation — all fully offline.
+  unknown names, empty list), MMR diversity re-ranking (lambda extremes,
+  near-duplicate demotion, all retrieval paths) and input validation —
+  all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
 ## Tech Stack
@@ -93,6 +104,7 @@ rag-chatbot-api/
 │   ├── rag.py         # Chunking + multi-tenant Qdrant store
 │   ├── hybrid.py      # BM25 keyword scoring + RRF fusion (mirrors EAAP)
 │   ├── multiquery.py  # Query expansion (LLM rephrasings / keyword form)
+│   ├── mmr.py         # MMR diversity re-ranking (TF-cosine redundancy)
 │   ├── embeddings.py  # OpenAI embedder + offline hashing embedder
 │   └── config.py      # Env-based settings (with .env support)
 ├── sample_docs/
@@ -277,7 +289,10 @@ when hybrid retrieval is on for the request, `multi-query` when multi-query
 retrieval is on, or `hybrid+multi-query` when both are on; hybrid hits
 additionally carry `vector_score` and `bm25_score` (either may be `null`
 when the chunk only ranked on the other side), and multi-query hits carry
-`matched_queries` (how many query variants ranked the chunk).
+`matched_queries` (how many query variants ranked the chunk). With
+`"mmr_lambda"` set, `retrieval` gains a `+mmr` suffix (e.g.
+`vector+mmr`, `hybrid+mmr`), hits carry `mmr_score`, and the response
+echoes `mmr_lambda` (`null` when off).
 
 Multi-turn: the response also reports `history_turns` — how many prior
 turns were included in the prompt. By default the API keeps the last

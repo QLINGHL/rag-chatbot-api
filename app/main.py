@@ -11,6 +11,9 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
   context (in-memory, per tenant; see DELETE .../history to clear it).
   Pass ``"documents": ["file.txt"]`` to restrict retrieval to those
   uploaded documents (vector, hybrid and multi-query paths alike).
+  Pass ``"mmr_lambda": 0.5`` to diversity-re-rank the candidate pool
+  with Maximal Marginal Relevance so near-duplicate chunks do not
+  crowd out the top-k.
 * DELETE /tenants/{tenant_id}/history - clear a tenant's stored chat
   history without touching its documents.
 * GET  /tenants/{tenant_id}/documents - list the documents the tenant has
@@ -94,6 +97,12 @@ class ChatRequest(BaseModel):
     # vector, hybrid and multi-query paths alike. Omitted (or empty) means
     # no restriction. Names that were never uploaded match nothing.
     documents: Optional[list[str]] = Field(default=None, max_length=20)
+    # Optional MMR diversity re-ranking strength, 0-1: 1 = pure
+    # relevance (original order), 0 = pure diversity after the top hit.
+    # The final top-k is picked from a 2*top_k candidate pool, trading
+    # retrieval score against term-frequency cosine similarity to the
+    # chunks already picked. Omitted = off, behaviour unchanged.
+    mmr_lambda: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 def build_prompt(question: str, contexts, history=None) -> tuple:
@@ -266,6 +275,7 @@ def chat(tenant_id: str, req: ChatRequest):
         multi_query=multi_query,
         query_expander=expander,
         documents=documents,
+        mmr_lambda=req.mmr_lambda,
     )
     history_enabled = (
         settings.chat_history_enabled
@@ -290,6 +300,10 @@ def chat(tenant_id: str, req: ChatRequest):
         parts.append("hybrid")
     if multi_query:
         parts.append("multi-query")
+    if req.mmr_lambda is not None:
+        if not parts:
+            parts.append("vector")
+        parts.append("mmr")
     return {
         "tenant_id": tenant_id,
         "question": req.question,
@@ -297,6 +311,7 @@ def chat(tenant_id: str, req: ChatRequest):
         "mode": mode,
         "retrieval": "+".join(parts) if parts else "vector",
         "documents": documents,
+        "mmr_lambda": req.mmr_lambda,
         "history_turns": sum(1 for m in history if m["role"] == "user"),
         "sources": contexts,
     }

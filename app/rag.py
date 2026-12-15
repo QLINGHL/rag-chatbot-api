@@ -26,6 +26,7 @@ from qdrant_client.models import (
 )
 
 from .hybrid import bm25_scores, rrf_fuse, rrf_fuse_many, tokenize
+from .mmr import mmr_rerank, validate_mmr_lambda
 from .multiquery import DEFAULT_NUM_VARIANTS, expand_query
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -228,6 +229,7 @@ class RagStore:
         num_variants: int = DEFAULT_NUM_VARIANTS,
         query_expander=None,
         documents=None,
+        mmr_lambda=None,
     ) -> List[Dict]:
         """Retrieve the top-k chunks for a query.
 
@@ -256,7 +258,18 @@ class RagStore:
         none given the expansion is the deterministic offline one. Hits
         additionally carry ``matched_queries`` — how many variants ranked
         the chunk in their candidate pool.
+
+        With ``mmr_lambda`` given (0-1), the final top-k is picked by
+        Maximal Marginal Relevance from a ``2 * top_k`` candidate pool
+        (see :mod:`app.mmr`): relevance is the retrieval score, redundancy
+        is term-frequency cosine against already-picked chunks, so
+        near-duplicate chunks stop crowding out diverse ones. It applies
+        to the vector-only, hybrid and multi-query paths alike, and hits
+        additionally carry ``mmr_score``. ``None`` (the default) disables
+        it and behaviour is exactly as before.
         """
+        if mmr_lambda is not None:
+            mmr_lambda = validate_mmr_lambda(mmr_lambda)
         name = self.ensure_collection(tenant_id)
         query_filter = source_filter(documents)
         if multi_query:
@@ -268,13 +281,18 @@ class RagStore:
                 num_variants,
                 query_expander,
                 query_filter,
+                mmr_lambda,
             )
         vector = self._embedder.embed([query])[0].tolist()
         if not hybrid:
-            return [
+            pool_k = top_k * 2 if mmr_lambda is not None else top_k
+            hits = [
                 {k: v for k, v in hit.items() if k != "id"}
-                for hit in self._vector_search(name, vector, top_k, query_filter)
+                for hit in self._vector_search(name, vector, pool_k, query_filter)
             ]
+            if mmr_lambda is not None:
+                return mmr_rerank(hits, top_k, mmr_lambda)
+            return hits
 
         # Candidate pool wider than top_k: fusion needs both rankings to
         # see chunks the other side would have cut off.
@@ -286,7 +304,9 @@ class RagStore:
             cid for cid, _ in sorted(bm25.items(), key=lambda kv: -kv[1])
         ]
         fused = rrf_fuse(
-            [hit["id"] for hit in vec_hits], bm25_ranked, top_k=top_k
+            [hit["id"] for hit in vec_hits],
+            bm25_ranked,
+            top_k=top_k * 2 if mmr_lambda is not None else top_k,
         )
         by_id = {hit["id"]: hit for hit in vec_hits}
         by_id.update(
@@ -314,6 +334,8 @@ class RagStore:
                     ),
                 }
             )
+        if mmr_lambda is not None:
+            return mmr_rerank(out, top_k, mmr_lambda)
         return out
 
     def _multi_query_search(
@@ -325,6 +347,7 @@ class RagStore:
         num_variants: int,
         query_expander,
         query_filter=None,
+        mmr_lambda=None,
     ) -> List[Dict]:
         """Expand ``query`` into variants, retrieve each one, fuse with RRF.
 
@@ -372,7 +395,9 @@ class RagStore:
             else:
                 ranked = [hit["id"] for hit in vec_hits]
             rankings.append(ranked)
-        fused = rrf_fuse_many(rankings, top_k=top_k)
+        fused = rrf_fuse_many(
+            rankings, top_k=top_k * 2 if mmr_lambda is not None else top_k
+        )
         matched: Dict[str, int] = {}
         for ranking in rankings:
             for cid in ranking:
@@ -399,6 +424,8 @@ class RagStore:
                     else None
                 )
             out.append(item)
+        if mmr_lambda is not None:
+            return mmr_rerank(out, top_k, mmr_lambda)
         return out
 
     def count(self, tenant_id: str) -> int:
