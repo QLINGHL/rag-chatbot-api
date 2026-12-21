@@ -28,6 +28,7 @@ from qdrant_client.models import (
 from .hybrid import bm25_scores, rrf_fuse, rrf_fuse_many, tokenize
 from .mmr import mmr_rerank, validate_mmr_lambda
 from .multiquery import DEFAULT_NUM_VARIANTS, expand_query
+from .threshold import filter_by_min_score, validate_min_score
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -230,6 +231,7 @@ class RagStore:
         query_expander=None,
         documents=None,
         mmr_lambda=None,
+        min_score=None,
     ) -> List[Dict]:
         """Retrieve the top-k chunks for a query.
 
@@ -267,32 +269,109 @@ class RagStore:
         to the vector-only, hybrid and multi-query paths alike, and hits
         additionally carry ``mmr_score``. ``None`` (the default) disables
         it and behaviour is exactly as before.
+
+        With ``min_score`` given (-1 to 1), hits whose final ``score``
+        is below it are dropped and never reach the caller, on the
+        vector-only, hybrid and multi-query paths alike and combined
+        with the document filter. The threshold is applied to the
+        candidate pool *before* MMR picks the final top-k, so a diverse
+        but below-threshold chunk cannot crowd out an above-threshold
+        one — MMR backfills from the pool instead. Mind the scale: the
+        final score is a cosine similarity ([-1, 1]) on the vector path
+        but an RRF score (at most about 0.033) on the hybrid and
+        multi-query paths, so the same threshold means very different
+        things per path (see :mod:`app.threshold`). ``None`` (the
+        default) disables it and behaviour is exactly as before. Use
+        :meth:`search_detailed` when the caller also needs to know how
+        many hits the threshold dropped.
+        """
+        return self.search_detailed(
+            tenant_id,
+            query,
+            top_k,
+            hybrid=hybrid,
+            multi_query=multi_query,
+            num_variants=num_variants,
+            query_expander=query_expander,
+            documents=documents,
+            mmr_lambda=mmr_lambda,
+            min_score=min_score,
+        )["hits"]
+
+    def search_detailed(
+        self,
+        tenant_id: str,
+        query: str,
+        top_k: int,
+        hybrid: bool = False,
+        multi_query: bool = False,
+        num_variants: int = DEFAULT_NUM_VARIANTS,
+        query_expander=None,
+        documents=None,
+        mmr_lambda=None,
+        min_score=None,
+    ) -> Dict:
+        """Like :meth:`search`, plus retrieval/threshold statistics.
+
+        Returns ``{"hits", "retrieved", "dropped_below_min_score",
+        "min_score"}``: ``retrieved`` is the candidate-pool size before
+        the threshold (``top_k``, or ``2 * top_k`` when MMR widens the
+        pool), ``dropped_below_min_score`` how many of those the
+        threshold removed. That pair is what lets a caller distinguish
+        "nothing was retrieved" (``retrieved == 0``) from "everything
+        retrieved was below the threshold" (``hits`` empty but
+        ``dropped_below_min_score > 0``).
         """
         if mmr_lambda is not None:
             mmr_lambda = validate_mmr_lambda(mmr_lambda)
+        if min_score is not None:
+            min_score = validate_min_score(min_score)
         name = self.ensure_collection(tenant_id)
         query_filter = source_filter(documents)
+        pool_k = top_k * 2 if mmr_lambda is not None else top_k
         if multi_query:
-            return self._multi_query_search(
+            pool = self._multi_query_search(
                 name,
                 query,
                 top_k,
+                pool_k,
                 hybrid,
                 num_variants,
                 query_expander,
                 query_filter,
-                mmr_lambda,
             )
-        vector = self._embedder.embed([query])[0].tolist()
-        if not hybrid:
-            pool_k = top_k * 2 if mmr_lambda is not None else top_k
-            hits = [
+        elif not hybrid:
+            vector = self._embedder.embed([query])[0].tolist()
+            pool = [
                 {k: v for k, v in hit.items() if k != "id"}
                 for hit in self._vector_search(name, vector, pool_k, query_filter)
             ]
-            if mmr_lambda is not None:
-                return mmr_rerank(hits, top_k, mmr_lambda)
-            return hits
+        else:
+            pool = self._hybrid_search(name, query, top_k, pool_k, query_filter)
+        retrieved = len(pool)
+        dropped = 0
+        if min_score is not None:
+            pool, dropped = filter_by_min_score(pool, min_score)
+        if mmr_lambda is not None:
+            hits = mmr_rerank(pool, top_k, mmr_lambda)
+        else:
+            hits = pool[:top_k]
+        return {
+            "hits": hits,
+            "retrieved": retrieved,
+            "dropped_below_min_score": dropped,
+            "min_score": min_score,
+        }
+
+    def _hybrid_search(
+        self, name: str, query: str, top_k: int, pool_k: int, query_filter=None
+    ) -> List[Dict]:
+        """Hybrid candidate pool: vector + BM25 rankings fused by RRF.
+
+        Returns up to ``pool_k`` hits in fused-score order (``pool_k``
+        is ``top_k``, or ``2 * top_k`` when MMR will pick from it).
+        """
+        vector = self._embedder.embed([query])[0].tolist()
 
         # Candidate pool wider than top_k: fusion needs both rankings to
         # see chunks the other side would have cut off.
@@ -306,7 +385,7 @@ class RagStore:
         fused = rrf_fuse(
             [hit["id"] for hit in vec_hits],
             bm25_ranked,
-            top_k=top_k * 2 if mmr_lambda is not None else top_k,
+            top_k=pool_k,
         )
         by_id = {hit["id"]: hit for hit in vec_hits}
         by_id.update(
@@ -334,8 +413,6 @@ class RagStore:
                     ),
                 }
             )
-        if mmr_lambda is not None:
-            return mmr_rerank(out, top_k, mmr_lambda)
         return out
 
     def _multi_query_search(
@@ -343,11 +420,11 @@ class RagStore:
         name: str,
         query: str,
         top_k: int,
+        pool_k: int,
         hybrid: bool,
         num_variants: int,
         query_expander,
         query_filter=None,
-        mmr_lambda=None,
     ) -> List[Dict]:
         """Expand ``query`` into variants, retrieve each one, fuse with RRF.
 
@@ -395,9 +472,7 @@ class RagStore:
             else:
                 ranked = [hit["id"] for hit in vec_hits]
             rankings.append(ranked)
-        fused = rrf_fuse_many(
-            rankings, top_k=top_k * 2 if mmr_lambda is not None else top_k
-        )
+        fused = rrf_fuse_many(rankings, top_k=pool_k)
         matched: Dict[str, int] = {}
         for ranking in rankings:
             for cid in ranking:
@@ -424,8 +499,6 @@ class RagStore:
                     else None
                 )
             out.append(item)
-        if mmr_lambda is not None:
-            return mmr_rerank(out, top_k, mmr_lambda)
         return out
 
     def count(self, tenant_id: str) -> int:

@@ -13,7 +13,12 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
   uploaded documents (vector, hybrid and multi-query paths alike).
   Pass ``"mmr_lambda": 0.5`` to diversity-re-rank the candidate pool
   with Maximal Marginal Relevance so near-duplicate chunks do not
-  crowd out the top-k.
+  crowd out the top-k. Pass ``"min_score": 0.3`` to drop retrieved
+  chunks whose final score is below the threshold before they can
+  ground an answer; if every chunk is dropped the answer is
+  ``no-context`` with ``"no_context_reason": "below_min_score"``
+  (mind the scale: cosine on the vector path, RRF ~0.01-0.03 on the
+  hybrid / multi-query paths).
 * DELETE /tenants/{tenant_id}/history - clear a tenant's stored chat
   history without touching its documents.
 * GET  /tenants/{tenant_id}/documents - list the documents the tenant has
@@ -103,6 +108,16 @@ class ChatRequest(BaseModel):
     # retrieval score against term-frequency cosine similarity to the
     # chunks already picked. Omitted = off, behaviour unchanged.
     mmr_lambda: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    # Optional minimum final retrieval score, -1 to 1: chunks scoring
+    # below it are dropped and never enter the prompt, on every
+    # retrieval path and combined with the document filter and MMR
+    # (applied to the candidate pool before MMR picks, so MMR backfills
+    # with above-threshold chunks). The score's scale depends on the
+    # path: cosine similarity ([-1, 1], useful thresholds ~0.3-0.7) for
+    # vector-only, but an RRF score (max ~0.033, useful ~0.01-0.03) for
+    # hybrid / multi-query — a vector-style 0.5 blocks everything
+    # there. Omitted = off, behaviour unchanged.
+    min_score: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
 
 
 def build_prompt(question: str, contexts, history=None) -> tuple:
@@ -124,14 +139,34 @@ def build_prompt(question: str, contexts, history=None) -> tuple:
     return system, "\n\n".join(user_parts)
 
 
-def generate_answer(question: str, contexts, history=None) -> tuple:
+def generate_answer(
+    question: str,
+    contexts,
+    history=None,
+    min_score=None,
+    dropped_below_min_score: int = 0,
+) -> tuple:
     """Return (answer, mode). Uses the chat API when a key is configured,
     otherwise falls back to an extractive answer from the top chunk.
 
     History only enters the LLM prompt: the offline extractive fallback
     answers from the top retrieved chunk exactly as before.
+
+    With no contexts, the answer distinguishes "nothing was retrieved"
+    from "chunks were retrieved but every one scored below
+    ``min_score``" (``dropped_below_min_score > 0``): the mode is
+    ``no-context`` either way, but the wording — and the response's
+    ``no_context_reason`` — say which happened.
     """
     if not contexts:
+        if dropped_below_min_score:
+            return (
+                "I found documents for this tenant, but every retrieved "
+                f"passage scored below the min_score threshold "
+                f"({min_score}), so I can't answer from them. Lower "
+                "min_score or upload more relevant documents.",
+                "no-context",
+            )
         return (
             "I don't have any documents for this tenant yet, so I can't "
             "answer that. Upload a document first.",
@@ -267,7 +302,7 @@ def chat(tenant_id: str, req: ChatRequest):
                 documents.append(name)
         if not documents:
             documents = None
-    contexts = store.search(
+    detailed = store.search_detailed(
         tenant_id,
         req.question,
         req.top_k,
@@ -276,7 +311,10 @@ def chat(tenant_id: str, req: ChatRequest):
         query_expander=expander,
         documents=documents,
         mmr_lambda=req.mmr_lambda,
+        min_score=req.min_score,
     )
+    contexts = detailed["hits"]
+    dropped_below_min_score = detailed["dropped_below_min_score"]
     history_enabled = (
         settings.chat_history_enabled
         if req.history_enabled is None
@@ -292,7 +330,23 @@ def chat(tenant_id: str, req: ChatRequest):
         history = history_store.get(tenant_id)
     else:
         history = []
-    answer, mode = generate_answer(req.question, contexts, history=history)
+    answer, mode = generate_answer(
+        req.question,
+        contexts,
+        history=history,
+        min_score=req.min_score,
+        dropped_below_min_score=dropped_below_min_score,
+    )
+    # Why there is no context, when there is none: the threshold dropped
+    # everything retrieved ("below_min_score") vs nothing was retrieved
+    # at all ("no_matches" — empty tenant, or a document filter matching
+    # no uploaded file). None when chunks did ground the answer.
+    if contexts:
+        no_context_reason = None
+    elif dropped_below_min_score:
+        no_context_reason = "below_min_score"
+    else:
+        no_context_reason = "no_matches"
     if history_enabled:
         history_store.add(tenant_id, req.question, answer)
     parts = []
@@ -312,6 +366,9 @@ def chat(tenant_id: str, req: ChatRequest):
         "retrieval": "+".join(parts) if parts else "vector",
         "documents": documents,
         "mmr_lambda": req.mmr_lambda,
+        "min_score": req.min_score,
+        "dropped_below_min_score": dropped_below_min_score,
+        "no_context_reason": no_context_reason,
         "history_turns": sum(1 for m in history if m["role"] == "user"),
         "sources": contexts,
     }

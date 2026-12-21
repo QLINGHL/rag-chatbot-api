@@ -65,6 +65,21 @@ Runs in two modes:
   the top hit. It combines with hybrid, multi-query and the document
   filter; hits carry `mmr_score` and the response echoes `mmr_lambda`.
   Omitted = off, behaviour unchanged.
+- 🚧 **Minimum-score threshold (optional)** — pass `"min_score": 0.3`
+  (-1 to 1) on `/chat` and retrieved chunks whose final `score` is
+  below it are dropped before they can ground an answer, so a question
+  the documents never mention stops being answered from the
+  least-irrelevant chunks. It applies on the vector, hybrid and
+  multi-query paths, combined with the document filter, and to the
+  candidate pool *before* MMR picks (so MMR backfills with
+  above-threshold chunks). Mind the scale: the final score is a cosine
+  similarity on the vector path (useful thresholds ~0.3–0.7) but an
+  RRF score on the hybrid / multi-query paths (max ~0.033, useful
+  ~0.01–0.03 — a cosine-style 0.5 blocks everything there). The
+  response echoes `min_score`, reports `dropped_below_min_score`, and
+  when the threshold drops everything the answer is `no-context` with
+  `"no_context_reason": "below_min_score"` (vs `"no_matches"` when
+  nothing was retrieved at all). Omitted = off, behaviour unchanged.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -78,7 +93,9 @@ Runs in two modes:
   (per-tenant memory, explicit history, opt-out, clear endpoint),
   per-document retrieval filter (vector / hybrid / multi-query paths,
   unknown names, empty list), MMR diversity re-ranking (lambda extremes,
-  near-duplicate demotion, all retrieval paths) and input validation —
+  near-duplicate demotion, all retrieval paths), minimum-score threshold
+  (weak-hit dropping on all paths, RRF vs cosine scale, MMR backfill,
+  below-threshold vs no-matches) and input validation —
   all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
@@ -105,6 +122,7 @@ rag-chatbot-api/
 │   ├── hybrid.py      # BM25 keyword scoring + RRF fusion (mirrors EAAP)
 │   ├── multiquery.py  # Query expansion (LLM rephrasings / keyword form)
 │   ├── mmr.py         # MMR diversity re-ranking (TF-cosine redundancy)
+│   ├── threshold.py   # Minimum-score threshold (cosine vs RRF score scales)
 │   ├── embeddings.py  # OpenAI embedder + offline hashing embedder
 │   └── config.py      # Env-based settings (with .env support)
 ├── sample_docs/
@@ -293,6 +311,23 @@ when the chunk only ranked on the other side), and multi-query hits carry
 `"mmr_lambda"` set, `retrieval` gains a `+mmr` suffix (e.g.
 `vector+mmr`, `hybrid+mmr`), hits carry `mmr_score`, and the response
 echoes `mmr_lambda` (`null` when off).
+
+With `"min_score"` set (-1 to 1), chunks whose final `score` is below
+the threshold are dropped and never enter the prompt; the response
+echoes `min_score` (`null` when off) and reports
+`dropped_below_min_score`. The threshold is judged on the final score,
+whose scale depends on the path: cosine similarity ([-1, 1]) for
+vector-only retrieval, but an RRF score for hybrid / multi-query
+(each ranking contributes at most `1/61`, so a hybrid hit ranked first
+by both sides scores only ~0.033). Use ~0.3–0.7 for vector, ~0.01–0.03
+for hybrid / multi-query. It combines with `"documents"`, `"hybrid"`,
+`"multi_query"` and `"mmr_lambda"` (applied to the candidate pool
+before MMR picks, so MMR backfills with above-threshold chunks). If
+every retrieved chunk is below the threshold, the answer is
+`"mode": "no-context"` with `"no_context_reason": "below_min_score"`;
+if nothing was retrieved at all (empty tenant, or a document filter
+matching no uploaded file) the reason is `"no_matches"` instead, and
+`null` when chunks did ground the answer.
 
 Multi-turn: the response also reports `history_turns` — how many prior
 turns were included in the prompt. By default the API keeps the last
