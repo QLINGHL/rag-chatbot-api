@@ -80,6 +80,23 @@ Runs in two modes:
   when the threshold drops everything the answer is `no-context` with
   `"no_context_reason": "below_min_score"` (vs `"no_matches"` when
   nothing was retrieved at all). Omitted = off, behaviour unchanged.
+- 🧾 **Answer citation verification (optional)** — pass
+  `"verify_citations": true` on `/chat` and the finished answer is
+  checked sentence by sentence against the retrieved chunks, fully
+  offline: each sentence's content-token overlap with its
+  best-matching chunk must reach 0.5, and every number in the answer
+  must appear in the chunks (so "refund within 90 days" against a
+  chunk that says 30 is flagged even though the words overlap). The
+  response carries a `citations` list — per sentence: `supported` /
+  `unsupported`, `overlap`, the best-matching `source` file and
+  `chunk_index`, and any `missing_numbers` — plus
+  `unsupported_count`. It runs on LLM and extractive-fallback answers
+  alike (`[1]`-style citation markers and the extractive preamble are
+  not treated as claims). It is a lexical check, not a proof: a
+  heavily paraphrased true sentence can be flagged for review, which
+  is the point — invented details whose words or numbers never appear
+  in the retrieved text get caught. Omitted = off, behaviour
+  unchanged (`citations` / `unsupported_count` are `null`).
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -95,7 +112,9 @@ Runs in two modes:
   unknown names, empty list), MMR diversity re-ranking (lambda extremes,
   near-duplicate demotion, all retrieval paths), minimum-score threshold
   (weak-hit dropping on all paths, RRF vs cosine scale, MMR backfill,
-  below-threshold vs no-matches) and input validation —
+  below-threshold vs no-matches), answer citation verification
+  (supported vs invented sentences, changed-number guard, citation
+  markers, CJK sentences, off-by-default) and input validation —
   all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
@@ -123,6 +142,7 @@ rag-chatbot-api/
 │   ├── multiquery.py  # Query expansion (LLM rephrasings / keyword form)
 │   ├── mmr.py         # MMR diversity re-ranking (TF-cosine redundancy)
 │   ├── threshold.py   # Minimum-score threshold (cosine vs RRF score scales)
+│   ├── citations.py   # Answer citation verification (per-sentence grounding)
 │   ├── embeddings.py  # OpenAI embedder + offline hashing embedder
 │   └── config.py      # Env-based settings (with .env support)
 ├── sample_docs/
@@ -328,6 +348,17 @@ every retrieved chunk is below the threshold, the answer is
 if nothing was retrieved at all (empty tenant, or a document filter
 matching no uploaded file) the reason is `"no_matches"` instead, and
 `null` when chunks did ground the answer.
+
+With `"verify_citations": true`, the finished answer — LLM or
+extractive-fallback — is checked sentence by sentence against the
+retrieved chunks (offline content-token overlap, threshold 0.5, plus
+a guard that every number in the answer appears in the chunks). The
+response then carries `citations` (per sentence: `status`
+`supported`/`unsupported`, `overlap`, best-matching `source` +
+`chunk_index`, `missing_numbers`) and `unsupported_count`; with the
+check off (the default) both are `null` and the answer is unchanged.
+A `no-context` answer has no chunks to support it, so its sentences
+are all reported unsupported.
 
 Multi-turn: the response also reports `history_turns` — how many prior
 turns were included in the prompt. By default the API keeps the last

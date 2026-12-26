@@ -18,7 +18,12 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
   ground an answer; if every chunk is dropped the answer is
   ``no-context`` with ``"no_context_reason": "below_min_score"``
   (mind the scale: cosine on the vector path, RRF ~0.01-0.03 on the
-  hybrid / multi-query paths).
+  hybrid / multi-query paths). Pass ``"verify_citations": true`` to
+  check the finished answer sentence by sentence against the retrieved
+  chunks (offline token-overlap + number guard): the response then
+  carries a ``citations`` list marking each sentence supported or
+  unsupported with its best-matching source chunk, plus
+  ``unsupported_count``.
 * DELETE /tenants/{tenant_id}/history - clear a tenant's stored chat
   history without touching its documents.
 * GET  /tenants/{tenant_id}/documents - list the documents the tenant has
@@ -41,6 +46,7 @@ from typing import Literal, Optional
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
+from .citations import verify_citations
 from .config import settings
 from .documents import extract_text, is_supported
 from .embeddings import get_embedder
@@ -118,6 +124,13 @@ class ChatRequest(BaseModel):
     # hybrid / multi-query — a vector-style 0.5 blocks everything
     # there. Omitted = off, behaviour unchanged.
     min_score: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    # Check the finished answer against the retrieved chunks, sentence
+    # by sentence (offline token overlap + a guard that every number
+    # in the answer appears in the chunks). Applies to LLM and
+    # extractive-fallback answers alike. Default off: the response
+    # then carries citations/unsupported_count as null, exactly the
+    # old behaviour otherwise.
+    verify_citations: bool = False
 
 
 def build_prompt(question: str, contexts, history=None) -> tuple:
@@ -349,6 +362,15 @@ def chat(tenant_id: str, req: ChatRequest):
         no_context_reason = "no_matches"
     if history_enabled:
         history_store.add(tenant_id, req.question, answer)
+    # Citation check runs on the finished answer, whichever mode
+    # produced it; off (the default) leaves both fields null.
+    if req.verify_citations:
+        report = verify_citations(answer, contexts)
+        citations = report["citations"]
+        unsupported_count = report["unsupported_count"]
+    else:
+        citations = None
+        unsupported_count = None
     parts = []
     if hybrid:
         parts.append("hybrid")
@@ -369,6 +391,9 @@ def chat(tenant_id: str, req: ChatRequest):
         "min_score": req.min_score,
         "dropped_below_min_score": dropped_below_min_score,
         "no_context_reason": no_context_reason,
+        "verify_citations": req.verify_citations,
+        "citations": citations,
+        "unsupported_count": unsupported_count,
         "history_turns": sum(1 for m in history if m["role"] == "user"),
         "sources": contexts,
     }
