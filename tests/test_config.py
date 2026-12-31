@@ -27,6 +27,8 @@ ENV_VARS = {
     "MULTI_QUERY_RETRIEVAL": ("multi_query_retrieval", "true", True),
     "CHAT_HISTORY_ENABLED": ("chat_history_enabled", "false", False),
     "CHAT_HISTORY_TURNS": ("chat_history_turns", "2", 2),
+    "DEDUPE_ON_INGEST": ("dedupe_on_ingest", "true", True),
+    "DEDUP_THRESHOLD": ("dedup_threshold", "0.95", 0.95),
 }
 
 # The defaults users see when a variable is unset (must match config.py
@@ -45,6 +47,8 @@ DOCUMENTED_DEFAULTS = {
     "MULTI_QUERY_RETRIEVAL": False,
     "CHAT_HISTORY_ENABLED": True,
     "CHAT_HISTORY_TURNS": 4,
+    "DEDUPE_ON_INGEST": False,
+    "DEDUP_THRESHOLD": 0.9,
 }
 
 

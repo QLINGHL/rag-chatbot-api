@@ -51,6 +51,12 @@ class Settings:
     # On by default; the offline extractive answer ignores history.
     chat_history_enabled: bool = True
     chat_history_turns: int = 4
+    # Near-duplicate suppression at ingestion: skip a new chunk that
+    # duplicates one already in the tenant's collection (exact hash, or
+    # TF-cosine at/above dedup_threshold). Off by default; an upload can
+    # override it per request with ?dedupe=true/false.
+    dedupe_on_ingest: bool = False
+    dedup_threshold: float = 0.9
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -79,6 +85,9 @@ class Settings:
             # 0/false/no turns history off.
             chat_history_enabled=_env_flag("CHAT_HISTORY_ENABLED", True),
             chat_history_turns=int(os.environ.get("CHAT_HISTORY_TURNS", "4")),
+            dedupe_on_ingest=os.environ.get("DEDUPE_ON_INGEST", "").lower()
+            in ("1", "true", "yes"),
+            dedup_threshold=float(os.environ.get("DEDUP_THRESHOLD", "0.9")),
         )
 
 

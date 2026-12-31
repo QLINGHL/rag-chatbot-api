@@ -10,6 +10,7 @@ server or Docker is required to run the demo. If ``QDRANT_URL`` is set,
 the store connects to a Qdrant server instead (see docker-compose.yml).
 """
 
+import logging
 import re
 import uuid
 from typing import Dict, List
@@ -25,10 +26,18 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from .dedup import (
+    DEFAULT_DEDUP_THRESHOLD,
+    chunk_hash,
+    partition_chunks,
+    validate_dedup_threshold,
+)
 from .hybrid import bm25_scores, rrf_fuse, rrf_fuse_many, tokenize
 from .mmr import mmr_rerank, validate_mmr_lambda
 from .multiquery import DEFAULT_NUM_VARIANTS, expand_query
 from .threshold import filter_by_min_score, validate_min_score
+
+logger = logging.getLogger(__name__)
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -138,23 +147,103 @@ class RagStore:
         return name
 
     def add_document(
-        self, tenant_id: str, source: str, text: str, chunk_size: int, overlap: int
+        self,
+        tenant_id: str,
+        source: str,
+        text: str,
+        chunk_size: int,
+        overlap: int,
+        dedupe: bool = False,
+        dedup_threshold: float = DEFAULT_DEDUP_THRESHOLD,
     ) -> int:
+        """Index a document; returns how many chunks were stored."""
+        return self.add_document_detailed(
+            tenant_id,
+            source,
+            text,
+            chunk_size,
+            overlap,
+            dedupe=dedupe,
+            dedup_threshold=dedup_threshold,
+        )["chunks_stored"]
+
+    def add_document_detailed(
+        self,
+        tenant_id: str,
+        source: str,
+        text: str,
+        chunk_size: int,
+        overlap: int,
+        dedupe: bool = False,
+        dedup_threshold: float = DEFAULT_DEDUP_THRESHOLD,
+    ) -> Dict:
+        """Index a document, optionally suppressing near-duplicate chunks.
+
+        With ``dedupe=True``, each new chunk is checked against the
+        chunks already in *this tenant's* collection (never another
+        tenant's) and against chunks kept earlier in the same upload:
+        an exact normalised-text hash match, or term-frequency cosine
+        at/above ``dedup_threshold`` (see :mod:`app.dedup`), skips the
+        chunk instead of embedding and storing another copy. Skipped
+        chunks are reported in ``duplicates`` with the source file and
+        chunk index they duplicate. ``dedupe=False`` (the default)
+        stores every chunk exactly as before.
+
+        Every stored point carries a ``chunk_hash`` payload (the
+        normalised-text hash), whether or not dedupe was on, so a later
+        deduped upload can exact-match chunks indexed before dedupe was
+        enabled; chunks indexed before hashes existed are hashed from
+        their stored text on the fly.
+        """
+        if dedupe:
+            dedup_threshold = validate_dedup_threshold(dedup_threshold)
         name = self.ensure_collection(tenant_id)
         chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap)
-        if not chunks:
-            return 0
-        vectors = self._embedder.embed(chunks)
-        points = [
-            PointStruct(
-                id=str(uuid.uuid4()),
-                vector=vector.tolist(),
-                payload={"text": chunk, "source": source, "chunk_index": i},
-            )
-            for i, (chunk, vector) in enumerate(zip(chunks, vectors))
+        records = [
+            {"text": chunk, "source": source, "chunk_index": i}
+            for i, chunk in enumerate(chunks)
         ]
-        self._client.upsert(collection_name=name, points=points)
-        return len(points)
+        duplicates: List[Dict] = []
+        if dedupe and records:
+            existing = self._scroll_corpus(name)
+            records, duplicates = partition_chunks(
+                records, existing, dedup_threshold
+            )
+            for skipped in duplicates:
+                logger.info(
+                    "dedup: tenant %s upload %s chunk %s skipped as %s "
+                    "duplicate of %s chunk %s (similarity %.4f)",
+                    tenant_id,
+                    source,
+                    skipped["chunk_index"],
+                    "exact" if skipped["exact"] else "near",
+                    skipped["matched_source"],
+                    skipped["matched_chunk_index"],
+                    skipped["similarity"],
+                )
+        if records:
+            vectors = self._embedder.embed([r["text"] for r in records])
+            points = [
+                PointStruct(
+                    id=str(uuid.uuid4()),
+                    vector=vector.tolist(),
+                    payload={
+                        "text": record["text"],
+                        "source": source,
+                        "chunk_index": record["chunk_index"],
+                        "chunk_hash": chunk_hash(record["text"]),
+                    },
+                )
+                for record, vector in zip(records, vectors)
+            ]
+            self._client.upsert(collection_name=name, points=points)
+        return {
+            "chunks_stored": len(records),
+            "chunks_skipped_duplicates": len(duplicates),
+            "duplicates": duplicates,
+            "dedupe": dedupe,
+            "dedup_threshold": dedup_threshold if dedupe else None,
+        }
 
     def _vector_search(self, name: str, vector, limit: int, query_filter=None) -> List[Dict]:
         """Vector search; returns hits with their Qdrant point id attached.
@@ -214,6 +303,7 @@ class RagStore:
                         "text": payload.get("text", ""),
                         "source": payload.get("source"),
                         "chunk_index": payload.get("chunk_index"),
+                        "chunk_hash": payload.get("chunk_hash"),
                     }
                 )
             if offset is None:

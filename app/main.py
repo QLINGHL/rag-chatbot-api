@@ -4,7 +4,10 @@ Multi-tenant retrieval-augmented generation over uploaded text documents:
 
 * POST /tenants/{tenant_id}/documents - upload a .txt/.md/.pdf file; its
   text is extracted, chunked, embedded and stored in that tenant's own
-  Qdrant collection.
+  Qdrant collection. Pass ``?dedupe=true`` to skip chunks that duplicate
+  ones already in the tenant's collection (exact normalised-text hash,
+  or TF-cosine at/above ``dedup_threshold``, default 0.9); the response
+  then reports how many chunks were skipped and what each duplicated.
 * POST /tenants/{tenant_id}/chat      - ask a question; the top-k chunks from
   the tenant's collection are retrieved and used to build the LLM prompt.
   The last few turns of this tenant's conversation are included as
@@ -224,6 +227,8 @@ def health():
         "multi_query_retrieval": settings.multi_query_retrieval,
         "chat_history_enabled": settings.chat_history_enabled,
         "chat_history_turns": settings.chat_history_turns,
+        "dedupe_on_ingest": settings.dedupe_on_ingest,
+        "dedup_threshold": settings.dedup_threshold,
     }
 
 
@@ -243,6 +248,19 @@ async def upload_document(
         le=9999,
         description="Characters shared between consecutive chunks of an "
         "oversized paragraph; must be smaller than chunk_size.",
+    ),
+    dedupe: Optional[bool] = Query(
+        default=None,
+        description="Skip chunks duplicating ones already in this "
+        "tenant's collection (exact hash or TF-cosine at/above "
+        "dedup_threshold). Omitted = the DEDUPE_ON_INGEST setting.",
+    ),
+    dedup_threshold: float = Query(
+        default=settings.dedup_threshold,
+        gt=0.0,
+        le=1.0,
+        description="Near-duplicate TF-cosine threshold in (0, 1]; "
+        "only used when dedupe is on.",
     ),
 ):
     try:
@@ -266,17 +284,24 @@ async def upload_document(
         raise HTTPException(status_code=400, detail=str(exc))
     if not text.strip():
         raise HTTPException(status_code=400, detail="File is empty.")
-    chunks = store.add_document(
+    dedupe_on = settings.dedupe_on_ingest if dedupe is None else dedupe
+    result = store.add_document_detailed(
         tenant_id=tenant_id,
         source=filename,
         text=text,
         chunk_size=chunk_size,
         overlap=chunk_overlap,
+        dedupe=dedupe_on,
+        dedup_threshold=dedup_threshold,
     )
     return {
         "tenant_id": tenant_id,
         "document": filename,
-        "chunks_stored": chunks,
+        "chunks_stored": result["chunks_stored"],
+        "chunks_skipped_duplicates": result["chunks_skipped_duplicates"],
+        "duplicates": result["duplicates"],
+        "dedupe": dedupe_on,
+        "dedup_threshold": result["dedup_threshold"],
         "total_chunks": store.count(tenant_id),
         "chunk_size": chunk_size,
         "chunk_overlap": chunk_overlap,

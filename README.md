@@ -97,6 +97,21 @@ Runs in two modes:
   is the point — invented details whose words or numbers never appear
   in the retrieved text get caught. Omitted = off, behaviour
   unchanged (`citations` / `unsupported_count` are `null`).
+- ♻️ **Near-duplicate suppression on ingest (optional)** — upload with
+  `?dedupe=true` (or set `DEDUPE_ON_INGEST=1`) and each new chunk is
+  checked against the chunks already in that tenant's collection before
+  it is embedded: an exact normalised-text hash match (same paragraph,
+  different line breaks/capitalisation) or term-frequency cosine
+  at/above `dedup_threshold` (default `0.9`, the same TF-cosine MMR
+  uses) skips the chunk instead of storing another copy, so
+  re-uploading a document or a revised edition does not spend top-k on
+  duplicates. Duplicates inside one upload are suppressed too; judging
+  is strictly within the tenant — another tenant's chunks never
+  suppress yours. The upload response reports
+  `chunks_skipped_duplicates` and a `duplicates` list naming the source
+  file and chunk index each skipped chunk duplicated (with
+  `similarity` and whether the match was `exact`). Omitted = off,
+  behaviour unchanged.
 - 🔌 **Pluggable embeddings** — OpenAI-compatible endpoint, or the built-in
   offline hashing embedder (TF-IDF-style, deterministic).
 - 🗄️ **Flexible vector store** — Qdrant in local embedded mode (path-based)
@@ -114,7 +129,9 @@ Runs in two modes:
   (weak-hit dropping on all paths, RRF vs cosine scale, MMR backfill,
   below-threshold vs no-matches), answer citation verification
   (supported vs invented sentences, changed-number guard, citation
-  markers, CJK sentences, off-by-default) and input validation —
+  markers, CJK sentences, off-by-default), near-duplicate suppression
+  on ingest (exact hash, near-duplicate threshold, intra-upload and
+  cross-tenant isolation, off-by-default) and input validation —
   all fully offline.
   `test_smoke.py` remains as a quick script-style check.
 
@@ -143,6 +160,7 @@ rag-chatbot-api/
 │   ├── mmr.py         # MMR diversity re-ranking (TF-cosine redundancy)
 │   ├── threshold.py   # Minimum-score threshold (cosine vs RRF score scales)
 │   ├── citations.py   # Answer citation verification (per-sentence grounding)
+│   ├── dedup.py       # Near-duplicate chunk suppression on ingest
 │   ├── embeddings.py  # OpenAI embedder + offline hashing embedder
 │   └── config.py      # Env-based settings (with .env support)
 ├── sample_docs/
@@ -277,6 +295,21 @@ via the `CHUNK_SIZE` / `CHUNK_OVERLAP` environment variables);
 `chunk_overlap` must be smaller than `chunk_size`, and the response echoes
 the values actually used. Overlap only applies when a single paragraph is
 longer than `chunk_size` — short paragraphs are packed whole.
+
+Near-duplicate suppression is opt-in per upload with `?dedupe=true`
+(default from `DEDUPE_ON_INGEST`, off) and `?dedup_threshold=0.9`
+(in `(0, 1]`, default from `DEDUP_THRESHOLD`): a new chunk that exactly
+hash-matches an existing chunk in the same tenant, or whose
+term-frequency cosine to the closest existing chunk reaches the
+threshold, is skipped instead of stored — duplicates within the same
+upload count too. The response then reports
+`chunks_skipped_duplicates` and `duplicates` (per skipped chunk: its
+`chunk_index`, the `matched_source` / `matched_chunk_index` it
+duplicates, `similarity`, and `exact`); with dedupe off both report
+zero/empty and every chunk is stored as before. Note the threshold is
+lexical: at the default 0.9 a long paragraph with one changed number
+still counts as a duplicate, so raise it towards 1 if small edits must
+always be kept.
 
 ```bash
 curl -X POST http://localhost:8000/tenants/acme/documents \
@@ -427,6 +460,8 @@ Chunk count for a tenant, and dropping a tenant's whole collection.
 | `MULTI_QUERY_RETRIEVAL`| *(empty = off)*         | `1`/`true` enables multi-query retrieval by default (question expanded into up to 3 variants, rankings fused by RRF); per-request `"multi_query"` overrides it |
 | `CHAT_HISTORY_ENABLED`| *(empty = on)*             | `0`/`false` turns off per-tenant in-memory chat history globally; per-request `"history_enabled"` overrides it |
 | `CHAT_HISTORY_TURNS`| `4`                          | How many prior turns (user question + assistant answer) are kept per tenant and included in the LLM prompt; older turns are dropped |
+| `DEDUPE_ON_INGEST`| *(empty = off)*              | `1`/`true` enables near-duplicate chunk suppression on upload by default; per-upload `?dedupe=` overrides it |
+| `DEDUP_THRESHOLD` | `0.9`                        | TF-cosine at/above which a new chunk counts as a near-duplicate of an existing one in the same tenant (exact hash matches always count); per-upload `?dedup_threshold=` overrides it |
 
 > Note: a tenant's collection is created with the vector size of the
 > embedder active at first upload. If you switch embedders (e.g. from the
